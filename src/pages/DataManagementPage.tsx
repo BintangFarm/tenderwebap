@@ -1,0 +1,263 @@
+import { useEffect, useState } from 'react';
+import { ErrorState, LoadingState, StatusBadge } from '../components/ui/States';
+import { useApiQuery } from '../hooks/useApiQuery';
+import { apiClient } from '../services/api';
+import type { DatasetPreviewResponse, ImportJob } from '../types/api';
+import { formatBytes, formatNumber } from '../utils/format';
+
+export function DataManagementPage({ onImportCompleted }: { onImportCompleted?: () => void }) {
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<DatasetPreviewResponse | null>(null);
+  const [mapping, setMapping] = useState<Record<string, string | null>>({});
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [activeJob, setActiveJob] = useState<ImportJob | null>(null);
+
+  const { data, loading, error, refetch } = useApiQuery(() => apiClient.getImports(), []);
+
+  useEffect(() => {
+    if (!activeJob || activeJob.status === 'completed' || activeJob.status === 'failed') {
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const updated = await apiClient.getImportJob(activeJob.job_uuid);
+        setActiveJob(updated);
+        if (updated.status === 'completed' || updated.status === 'failed') {
+          refetch();
+          if (updated.status === 'completed') onImportCompleted?.();
+        }
+      } catch {
+        // continue polling on transient error
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeJob, refetch, onImportCompleted]);
+
+  const adminKey = sessionStorage.getItem('opentender_admin_key') || undefined;
+
+  const handleInspect = async () => {
+    if (!selectedFile) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const res = await apiClient.previewDataset(selectedFile, adminKey);
+      setPreview(res);
+      setMapping(res.suggested_mapping);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Preview failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartImport = async () => {
+    if (!selectedFile && !preview?.saved_raw_path) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const job = await apiClient.startImport(
+        preview?.saved_raw_path
+          ? { rawFilename: preview.saved_raw_path, columnMapping: mapping }
+          : { file: selectedFile || undefined, columnMapping: mapping },
+        adminKey
+      );
+      setActiveJob(job);
+      refetch();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Import start failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div>
+      {actionError && <ErrorState error={actionError} />}
+
+      <div className="ot-card" style={{ marginBottom: 16 }}>
+        <div className="ot-card-header">
+          <div>
+            <h2 className="ot-card-title">1. Upload & Schema Inspection</h2>
+            <div className="ot-card-sub">
+              Supported formats: CSV, CSV.GZ, ZIP, TAR.GZ. Files are streamed in chunks without loading everything into RAM.
+            </div>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            type="file"
+            accept=".csv,.gz,.zip,.tgz"
+            onChange={(e) => {
+              setSelectedFile(e.target.files?.[0] || null);
+              setPreview(null);
+            }}
+          />
+          <button
+            type="button"
+            className="ot-btn"
+            disabled={!selectedFile || busy}
+            onClick={handleInspect}
+          >
+            {busy ? 'Inspecting...' : 'Inspect Schema & Preview'}
+          </button>
+          <button
+            type="button"
+            className="ot-btn ot-btn-primary"
+            disabled={(!selectedFile && !preview) || busy}
+            onClick={handleStartImport}
+          >
+            Start ETL Import
+          </button>
+        </div>
+      </div>
+
+      {activeJob && (
+        <div className="ot-card" style={{ marginBottom: 16 }}>
+          <div className="ot-card-header">
+            <div>
+              <h2 className="ot-card-title">Active ETL Job: {activeJob.filename}</h2>
+              <div className="ot-card-sub">
+                Stage: <code>{activeJob.stage}</code> · Progress: {activeJob.progress_pct}%
+              </div>
+            </div>
+            <StatusBadge status={activeJob.status} />
+          </div>
+          <div className="ot-progress-track" style={{ marginBottom: 12 }}>
+            <div className="ot-progress-fill" style={{ width: `${activeJob.progress_pct}%` }} />
+          </div>
+          <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', fontSize: 13 }}>
+            <span>Rows Processed: <strong>{formatNumber(activeJob.total_rows)}</strong></span>
+            <span>Valid: <strong>{formatNumber(activeJob.valid_rows)}</strong></span>
+            <span>Invalid Flagged: <strong>{formatNumber(activeJob.invalid_rows)}</strong></span>
+            <span>Duplicates: <strong>{formatNumber(activeJob.duplicate_rows)}</strong></span>
+            <span>Inserted Tenders: <strong>{formatNumber(activeJob.inserted_tenders)}</strong></span>
+            <span>Inserted Awards: <strong>{formatNumber(activeJob.inserted_awards)}</strong></span>
+          </div>
+          {activeJob.error_log && (
+            <div className="ot-banner ot-banner-red" style={{ marginTop: 12, marginBottom: 0 }}>
+              <span className="ot-mono">{activeJob.error_log}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {preview && (
+        <div className="ot-card" style={{ marginBottom: 16 }}>
+          <div className="ot-card-header">
+            <div>
+              <h2 className="ot-card-title">2. Detected Schema Mapping ({preview.filename})</h2>
+              <div className="ot-card-sub">
+                Format: {preview.file_format} · Size: {formatBytes(preview.file_size_bytes)} · Reader:{' '}
+                {preview.engine_note}
+              </div>
+            </div>
+          </div>
+
+          <div className="ot-grid-3">
+            {Object.keys(preview.suggested_mapping).map((canonicalKey) => (
+              <div key={canonicalKey} className="ot-field">
+                <label>{canonicalKey}</label>
+                <select
+                  className="ot-select"
+                  value={mapping[canonicalKey] || ''}
+                  onChange={(e) =>
+                    setMapping((prev) => ({
+                      ...prev,
+                      [canonicalKey]: e.target.value || null,
+                    }))
+                  }
+                >
+                  <option value="">(Unmapped)</option>
+                  {preview.columns.map((col) => (
+                    <option key={col} value={col}>
+                      {col} ({preview.inferred_types[col] || 'string'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+          </div>
+
+          <div className="ot-table-wrap" style={{ marginTop: 12 }}>
+            <table className="ot-table">
+              <thead>
+                <tr>
+                  {preview.columns.slice(0, 8).map((c) => (
+                    <th key={c}>{c}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {preview.sample_rows.slice(0, 5).map((row, idx) => (
+                  <tr key={idx}>
+                    {preview.columns.slice(0, 8).map((c) => (
+                      <td key={c}>{row[c] || '—'}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <div className="ot-card">
+        <div className="ot-card-header">
+          <h2 className="ot-card-title">Import History</h2>
+          <button type="button" className="ot-btn" onClick={refetch}>
+            Refresh
+          </button>
+        </div>
+
+        {loading && !data ? (
+          <LoadingState message="Loading import history..." />
+        ) : error ? (
+          <ErrorState error={error} onRetry={refetch} />
+        ) : (
+          <div className="ot-table-wrap">
+            <table className="ot-table">
+              <thead>
+                <tr>
+                  <th>Filename</th>
+                  <th>Format</th>
+                  <th>Status</th>
+                  <th>Stage</th>
+                  <th className="ot-num">Rows</th>
+                  <th className="ot-num">Tenders</th>
+                  <th className="ot-num">Awards</th>
+                  <th>Processed Output</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(data?.items || []).length === 0 ? (
+                  <tr>
+                    <td colSpan={8} style={{ textAlign: 'center', padding: 24, color: 'var(--slate-500)' }}>
+                      No dataset imports recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  (data?.items || []).map((job) => (
+                    <tr key={job.job_uuid}>
+                      <td style={{ fontWeight: 600 }}>{job.filename}</td>
+                      <td>{job.file_format}</td>
+                      <td>
+                        <StatusBadge status={job.status} />
+                      </td>
+                      <td className="ot-mono">{job.stage}</td>
+                      <td className="ot-num">{formatNumber(job.total_rows)}</td>
+                      <td className="ot-num">{formatNumber(job.inserted_tenders)}</td>
+                      <td className="ot-num">{formatNumber(job.inserted_awards)}</td>
+                      <td className="ot-mono">{job.parquet_path || '—'}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

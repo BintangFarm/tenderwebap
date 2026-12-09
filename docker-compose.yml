@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: opentender-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-opentender}
+      POSTGRES_USER: ${POSTGRES_USER:-opentender}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opentender_dev_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/app/db/postgres_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-opentender} -d ${POSTGRES_DB:-opentender}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: opentender-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-opentender}:${POSTGRES_PASSWORD:-opentender_dev_password}@postgres:5432/${POSTGRES_DB:-opentender}
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      DATA_DIR: /app/data
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+
+  frontend:
+    image: node:24-alpine
+    container_name: opentender-frontend
+    working_dir: /app
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: http://127.0.0.1:8000
+    ports:
+      - "5173:5173"
+    volumes:
+      - .:/app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+
+volumes:
+  postgres_data:
